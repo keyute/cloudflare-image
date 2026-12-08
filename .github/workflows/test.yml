@@ -1,0 +1,166 @@
+name: Test
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+concurrency:
+  group: ${{ github.ref }}-${{ github.workflow }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run build
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # triggering_actor, not github.actor or the PR author: both of those stay
+    # dependabot[bot] through a re-run (a re-run keeps the original actor's
+    # privileges), so neither ever lints a Dependabot PR. triggering_actor is whoever
+    # pressed re-run, so Dependabot's own run skips and a maintainer can re-run to
+    # verify the bump.
+    # pull_request only because MegaLinter's diff mode needs github.base_ref, empty on
+    # push; a skipped lint leaves ci green.
+    if: github.event_name == 'pull_request' && github.triggering_actor != 'dependabot[bot]'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run MegaLinter
+        # The documentation flavor covers every linter in ENABLE_LINTERS at ~1/3 the image
+        # size of the javascript flavor.
+        uses: oxsecurity/megalinter/flavors/documentation@f2fe8c1cba37091848df3e524066c8c23ef353ed # v10.2.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Findings go to the job summary, like every other check here.
+          GITHUB_COMMENT_REPORTER: false
+          # Allowlist, not descriptors: descriptors gain linters across majors and auto-enable.
+          # Must stay on one line with no spaces after the commas: MegaLinter
+          # splits on "," without stripping, so " YAML_YAMLLINT" matches no
+          # linter and is silently dropped.
+          ENABLE_LINTERS: ACTION_ACTIONLINT,ACTION_ZIZMOR,YAML_YAMLLINT,MARKDOWN_RUMDL,REPOSITORY_BETTERLEAKS
+          # Without this, MegaLinter deactivates MARKDOWN_RUMDL in favour of
+          # markdownlint even when it is the only MARKDOWN linter enabled.
+          MARKDOWN_DEFAULT_STYLE: rumdl
+          # The config defaults to a dotfile name; point it at the visible one so
+          # .github/linters holds no hidden files.
+          MARKDOWN_RUMDL_CONFIG_FILE: rumdl.toml
+          # MegaLinter classes rumdl as a formatter and defaults its findings to
+          # non-blocking; this makes them fail the gate.
+          MARKDOWN_RUMDL_DISABLE_ERRORS: false
+          # One failed online audit aborts the whole zizmor run; --offline
+          # forces offline despite GITHUB_TOKEN being set, keeping the static audits.
+          ACTION_ZIZMOR_ARGUMENTS: --offline
+          VALIDATE_ALL_CODEBASE: false
+          DEFAULT_BRANCH: ${{ github.base_ref }}
+          # The config defaults to a dotfile name; point it at the visible one so
+          # .github/linters holds no hidden files.
+          YAML_YAMLLINT_CONFIG_FILE: yamllint.yml
+  ci:
+    if: always()
+    needs: [build, lint]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+  dependabot-automerge:
+    needs: ci
+    # !cancelled() plus the explicit result: without a status function the job is skipped
+    # whenever any job upstream of ci was skipped.
+    # Actor and PR author: only Dependabot's own pushes, never someone else's commit on its
+    # branch; decide() checks the actor and action again.
+    if: ${{ !cancelled() && needs.ci.result == 'success' && github.event_name == 'pull_request' && github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }} # zizmor: ignore[bot-conditions]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    # The job must never check out or execute the PR's code.
+    # There is no merge queue on a user-owned repo, so this merges directly after ci.
+    # A GITHUB_TOKEN merge triggers no push run of this workflow; the merged head already passed ci, and publishing happens only on a tag.
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        # Fails (rather than emitting no updates) when the PR's first commit is not Dependabot's
+        # or nothing parses; the empty outputs then send the PR down the manual path.
+        continue-on-error: true
+      - name: Merge or flag for review
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GROUP: ${{ steps.metadata.outputs.dependency-group }}
+          UPDATES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          ACTOR: ${{ github.actor }}
+          EVENT_ACTION: ${{ github.event.action }}
+        with:
+          script: |
+            // Returns why the PR needs a human, or null when it may merge. Fails closed.
+            function decide(group, updates, actor, action) {
+              const tail = (v) => (v || '').replace(/^v?\d+(\.\d+)*/, '');
+              // Commit author fields are forgeable, so the trustworthy signal is that Dependabot
+              // itself pushed the payload head SHA. github.actor is the pusher and survives re-runs.
+              if ((action !== 'opened' && action !== 'synchronize') || actor !== 'dependabot[bot]') {
+                return `triggered by ${actor} (${action}), not a Dependabot push`;
+              }
+              if (group !== 'auto' && group !== 'security') return `group "${group || 'none'}" is not auto-merged`;
+              if (updates.length === 0) return 'no Dependabot metadata';
+              for (const u of updates) {
+                const type = u.updateType;
+                let why = null;
+                if (type !== 'version-update:semver-minor' && type !== 'version-update:semver-patch') {
+                  if (!type) why = 'unclassified update';
+                  else if (type === 'version-update:semver-major') why = 'major update';
+                  else why = `unsupported update type ${type}`;
+                } else if (group === 'security' && type !== 'version-update:semver-patch') why = 'security update above patch level';
+                // Only the numeric part may move: what follows it is an image variant, rebuild counter,
+                // pre-release label or pseudo-version hash, and a change there is a different artifact,
+                // not a newer release. prevVersion can be empty.
+                else if (!/^v?\d/.test(u.newVersion || '') || tail(u.prevVersion) !== tail(u.newVersion)) why = 'version format changed';
+                if (why) return `${u.dependencyName} ${u.prevVersion} -> ${u.newVersion}: ${why}`;
+              }
+              return null;
+            }
+
+            const pr = context.payload.pull_request;
+            // Everything is pinned to the SHA Dependabot pushed; a later push starts a newer run,
+            // which owns the PR from then on.
+            const head = pr.head.sha;
+            const isCurrent = async () => {
+              const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+              return data.state === 'open' && data.head.sha === head;
+            };
+            let reason = decide(process.env.GROUP, JSON.parse(process.env.UPDATES || '[]'), process.env.ACTOR, process.env.EVENT_ACTION);
+
+            if (reason === null) {
+              if (!(await isCurrent())) return core.notice('Head moved or PR closed; nothing to do');
+              try {
+                await github.rest.pulls.merge({ ...context.repo, pull_number: pr.number, merge_method: 'squash', sha: head });
+              } catch (e) {
+                reason = `merge of ${head} failed: ${e.message}`;
+              }
+              if (reason === null) {
+                // GitHub's "Automatically delete head branches" skips merges made with GITHUB_TOKEN.
+                await github.rest.git.deleteRef({ ...context.repo, ref: `heads/${pr.head.ref}` });
+                return core.notice(`${head} merged`);
+              }
+            }
+
+            core.notice(`Manual review needed: ${reason}`);

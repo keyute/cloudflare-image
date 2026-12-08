@@ -3,23 +3,58 @@ updates:
   - package-ecosystem: 'npm'
     directory: '/'
     schedule:
-      interval: 'daily'
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Singapore'
     cooldown:
       default-days: 7
+    # Majors and held names open as separate PRs that wait for a maintainer; at the
+    # default of 5, a few of them stop new "auto" PRs from opening.
+    open-pull-requests-limit: 10
+    # Group names are a contract with the dependabot-automerge job in test.yml: "auto" and
+    # patch-level "security" PRs merge on green ci, "review" waits for a maintainer.
     groups:
-      non-breaking:
+      auto:
         patterns:
           - '*'
         update-types:
           - minor
           - patch
+      review:
+        patterns:
+          - '*'
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+  # Workflow actions are pinned to commit SHAs; this is what keeps them current.
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
       interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Singapore'
     cooldown:
       default-days: 7
+    open-pull-requests-limit: 10
     groups:
-      all:
+      auto:
         patterns:
           - '*'
+        # test.yml's lint job skips Dependabot PRs, so CI never exercises a MegaLinter bump (auto and security).
+        exclude-patterns:
+          - 'oxsecurity/megalinter*'
+        update-types:
+          - minor
+          - patch
+      review:
+        patterns:
+          - '*'
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+        exclude-patterns:
+          - 'oxsecurity/megalinter*'
