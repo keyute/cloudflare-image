@@ -34,11 +34,11 @@
     "react-dom": ">=19"
   },
   "devDependencies": {
-    "@types/react": "19.3.3",
+    "@types/react": "19.3.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "tsdown": "0.23.10",
-    "typescript": "^7.0.2"
+    "tsdown": "0.23.11",
+    "typescript": "^7.1.2"
   },
   "keywords": [
     "cloudflare",
